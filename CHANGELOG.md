@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.8](https://github.com/kohbis/spotter/compare/v0.1.7...v0.1.8) (2026-12-20)
+
+
+### Build System
+
+* **deps:** bump tokio from 1.54.1 to 1.54.2 ([71d0513](https://github.com/kohbis/spotter/commit/71d051301c0f96c424385e964045bc7794aa0559))
+
 ## [0.1.7](https://github.com/kohbis/spotter/compare/v0.1.6...v0.1.7) (2026-12-13)
 
 
