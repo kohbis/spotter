@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.1.8](https://github.com/kohbis/spotter/compare/v0.1.7...v0.1.8) (2026-12-29)
+
+
+### Features
+
+* add --os, --sort, --output and multi-value --instance-type ([ff6d38f](https://github.com/kohbis/spotter/commit/ff6d38f91a9619927c6676f5510a14bd3fed1d13))
+
+
+### Bug Fixes
+
+* match instance types exactly and validate regions from live data ([55b9ca8](https://github.com/kohbis/spotter/commit/55b9ca8af4a7e5c8a934f98abee898b3f2dd459e))
+
+
+### Build System
+
+* **deps:** bump tokio from 1.54.1 to 1.54.2 ([71d0513](https://github.com/kohbis/spotter/commit/71d051301c0f96c424385e964045bc7794aa0559))
+* **deps:** bump tokio from 1.54.2 to 1.55.0 ([4ce1c66](https://github.com/kohbis/spotter/commit/4ce1c66825ec3dcb15ba91de904561b2b2607c32))
+* **deps:** update dependencies to latest versions ([c7cc1db](https://github.com/kohbis/spotter/commit/c7cc1dbefffbfaf10aca31a3a77d3db377b078be))
+
+
+### Continuous Integration
+
+* run clippy with -D warnings on pull requests ([1ea97bd](https://github.com/kohbis/spotter/commit/1ea97bd8878834cec5d73debf991b5a850c5b0d0))
+
 ## [0.1.7](https://github.com/kohbis/spotter/compare/v0.1.6...v0.1.7) (2026-12-13)
 
 
