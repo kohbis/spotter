@@ -10,7 +10,9 @@ A command-line tool for AWS EC2 Spot Instance Advisor. Spotter helps you find th
 - 🔍 View spot instance interruption rates and savings percentages
 - 🌐 Support for all AWS regions (validated against the latest Spot Advisor data)
 - 🔎 Filter by instance type, family, or size
-- 📊 Tabular output for easy comparison
+- 🐧 Linux or Windows advisor data
+- ↕️ Sort by name, savings, interruption rate, or price
+- 📊 Table, JSON, or CSV output
 
 ## Installation
 
@@ -65,6 +67,17 @@ spotter --instance-type large
 
 # Filter by specific instance type
 spotter --instance-type m5.large
+
+# Multiple filters (comma-separated and/or repeated); a row matches if any filter matches
+spotter -i m5,c5 -i large
+```
+
+### Choosing the OS
+
+Interruption rate and savings differ between Linux and Windows. The default is `linux`.
+
+```bash
+spotter --os windows
 ```
 
 ### Show Spot Prices
@@ -77,6 +90,26 @@ spotter --instance-type m5.large
 spotter --spot-price
 ```
 
+### Sorting
+
+```bash
+# name (default): family, then cores, then memory
+# savings: highest savings first
+# interruption: lowest interruption rate first, then highest savings
+# price: cheapest spot price for the selected OS first (requires --spot-price)
+spotter --sort savings
+spotter --sort price --spot-price --os windows
+```
+
+### Output Format
+
+`table` (default), `json` or `csv`. Logs go to stderr, so stdout can be piped.
+
+```bash
+spotter -i m5 --output json | jq '.[0]'
+spotter --spot-price --output csv > spot.csv
+```
+
 ### Help
 
 ```bash
@@ -85,18 +118,18 @@ spotter --help
 
 ## Example Output
 
-`spotter --spot-price`, showing a few instance types (values change over time):
+`spotter -i c5.large,m5.large,r5.large --spot-price` (values change over time):
 
 ```
-+---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
-| Instance Type | Region    | Interruption Rate | Memory (GB) | Cores | Linux Spot Price | Windows Spot Price | Savings |
-+---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
-| c5.large      | us-east-1 | 10-15%            | 4.0         | 2     | 0.0385           | 0.1235             | 61%     |
-+---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
-| m5.large      | us-east-1 | >20%              | 8.0         | 2     | 0.0434           | 0.1311             | 59%     |
-+---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
-| r5.large      | us-east-1 | >20%              | 16.0        | 2     | 0.061            | 0.1391             | 62%     |
-+---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
++---------------+-----------+-------+-------------------+-------------+-------+------------------+--------------------+---------+
+| Instance Type | Region    | OS    | Interruption Rate | Memory (GB) | Cores | Linux Spot Price | Windows Spot Price | Savings |
++---------------+-----------+-------+-------------------+-------------+-------+------------------+--------------------+---------+
+| c5.large      | us-east-1 | linux | 10-15%            | 4.0         | 2     | 0.0385           | 0.1235             | 61%     |
++---------------+-----------+-------+-------------------+-------------+-------+------------------+--------------------+---------+
+| m5.large      | us-east-1 | linux | >20%              | 8.0         | 2     | 0.0434           | 0.1311             | 59%     |
++---------------+-----------+-------+-------------------+-------------+-------+------------------+--------------------+---------+
+| r5.large      | us-east-1 | linux | >20%              | 16.0        | 2     | 0.061            | 0.1391             | 62%     |
++---------------+-----------+-------+-------------------+-------------+-------+------------------+--------------------+---------+
 ```
 
 ## How It Works

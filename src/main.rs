@@ -4,6 +4,7 @@ mod display;
 
 use anyhow::Result;
 use clap::Parser;
+use cli::OutputFormat;
 use reqwest::Client;
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ async fn main() -> Result<()> {
     env_logger::Builder::new()
         .filter_level(cli.verbose.log_level_filter())
         .init();
+
+    cli::validate_cli(&cli)?;
 
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -46,24 +49,35 @@ async fn main() -> Result<()> {
         );
     }
 
-    let rows = display::build_rows(
+    let mut rows = display::build_rows(
         &cli.region,
-        cli.instance_type.as_deref(),
+        &cli.instance_type,
+        cli.os,
         &advisor_data,
         price_data.as_ref(),
     );
+    display::sort_rows(&mut rows, cli.sort, cli.os);
     log::info!(
-        "Found {} spot instances for region: {}",
+        "Found {} spot instances for region: {}, os: {}",
         rows.len(),
-        cli.region
+        cli.region,
+        cli.os
     );
 
     if rows.is_empty() {
-        log::warn!("No spot instances found for the given region and filter");
+        log::warn!("No spot instances found for the given region, OS and filters");
     }
 
     let stdout = std::io::stdout().lock();
-    let result = display::write_table(&rows, &cli.region, cli.spot_price, stdout);
+    let result = match cli.output {
+        OutputFormat::Table => {
+            display::write_table(&rows, &cli.region, cli.os, cli.spot_price, stdout)
+        }
+        OutputFormat::Json => {
+            display::write_json(&rows, &cli.region, cli.os, cli.spot_price, stdout)
+        }
+        OutputFormat::Csv => display::write_csv(&rows, &cli.region, cli.os, cli.spot_price, stdout),
+    };
     // A closed pipe (e.g. `| head`) is not an error for a CLI.
     if let Err(e) = result
         && !is_broken_pipe(&e)
