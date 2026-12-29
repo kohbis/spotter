@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, bail};
 use clap::Parser;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 
@@ -21,57 +21,23 @@ pub struct Cli {
     pub verbose: Verbosity<InfoLevel>,
 }
 
-/// List of valid AWS regions
-/// ref: https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html
-const VALID_AWS_REGIONS: &[&str] = &[
-    "us-east-1",      // US East (N. Virginia)
-    "us-east-2",      // US East (Ohio)
-    "us-west-1",      // US West (N. California)
-    "us-west-2",      // US West (Oregon)
-    "af-south-1",     // Africa (Cape Town)
-    "ap-east-1",      // Asia Pacific (Hong Kong)
-    "ap-south-1",     // Asia Pacific (Mumbai)
-    "ap-south-2",     // Asia Pacific (Hyderabad)
-    "ap-southeast-1", // Asia Pacific (Singapore)
-    "ap-southeast-2", // Asia Pacific (Sydney)
-    "ap-southeast-3", // Asia Pacific (Jakarta)
-    "ap-southeast-4", // Asia Pacific (Melbourne)
-    "ap-northeast-1", // Asia Pacific (Tokyo)
-    "ap-northeast-2", // Asia Pacific (Seoul)
-    "ap-northeast-3", // Asia Pacific (Osaka)
-    "ca-central-1",   // Canada (Central)
-    "ca-west-1",      // Canada (Calgary)
-    "eu-central-1",   // Europe (Frankfurt)
-    "eu-central-2",   // Europe (Zurich)
-    "eu-west-1",      // Europe (Ireland)
-    "eu-west-2",      // Europe (London)
-    "eu-west-3",      // Europe (Paris)
-    "eu-south-1",     // Europe (Milan)
-    "eu-south-2",     // Europe (Spain)
-    "eu-north-1",     // Europe (Stockholm)
-    "il-central-1",   // Israel (Tel Aviv)
-    "me-south-1",     // Middle East (Bahrain)
-    "me-central-1",   // Middle East (UAE)
-    "sa-east-1",      // South America (São Paulo)
-];
-
-/// Validates if the provided region is a valid AWS region
-pub fn validate_region(region: &str) -> Result<()> {
-    if VALID_AWS_REGIONS.contains(&region) {
+/// Validates that the provided region exists in the given list of available
+/// regions (taken from the fetched Spot Advisor data).
+/// On failure, returns an error listing the available regions, sorted.
+pub fn validate_region<'a>(
+    region: &str,
+    available_regions: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let mut regions: Vec<&str> = available_regions.into_iter().collect();
+    if regions.contains(&region) {
         Ok(())
     } else {
-        Err(anyhow!(
-            "Invalid AWS region '{}'. Please use a valid AWS region code (e.g., us-east-1, eu-west-1, ap-northeast-1)",
-            region
-        ))
-    }
-}
-
-impl Cli {
-    /// Validates the CLI arguments
-    pub fn validate(&self) -> Result<()> {
-        validate_region(&self.region)?;
-        Ok(())
+        regions.sort_unstable();
+        bail!(
+            "Invalid AWS region '{}'. Available regions: {}",
+            region,
+            regions.join(", ")
+        )
     }
 }
 
@@ -85,7 +51,7 @@ mod tests {
         let cli = Cli::parse_from(["spotter"]);
         assert_eq!(cli.region, "us-east-1");
         assert_eq!(cli.instance_type, None);
-        assert_eq!(cli.spot_price, false);
+        assert!(!cli.spot_price);
     }
 
     #[test]
@@ -93,7 +59,7 @@ mod tests {
         let cli = Cli::parse_from(["spotter", "--region", "eu-west-1"]);
         assert_eq!(cli.region, "eu-west-1");
         assert_eq!(cli.instance_type, None);
-        assert_eq!(cli.spot_price, false);
+        assert!(!cli.spot_price);
 
         // Test short form
         let cli = Cli::parse_from(["spotter", "-r", "ap-northeast-1"]);
@@ -105,7 +71,7 @@ mod tests {
         let cli = Cli::parse_from(["spotter", "--instance-type", "m5.large"]);
         assert_eq!(cli.region, "us-east-1");
         assert_eq!(cli.instance_type, Some("m5.large".to_string()));
-        assert_eq!(cli.spot_price, false);
+        assert!(!cli.spot_price);
 
         // Test short form
         let cli = Cli::parse_from(["spotter", "-i", "t3"]);
@@ -117,7 +83,7 @@ mod tests {
         let cli = Cli::parse_from(["spotter", "--spot-price"]);
         assert_eq!(cli.region, "us-east-1");
         assert_eq!(cli.instance_type, None);
-        assert_eq!(cli.spot_price, true);
+        assert!(cli.spot_price);
     }
 
     #[test]
@@ -132,7 +98,7 @@ mod tests {
         ]);
         assert_eq!(cli.region, "us-west-2");
         assert_eq!(cli.instance_type, Some("c5.xlarge".to_string()));
-        assert_eq!(cli.spot_price, true);
+        assert!(cli.spot_price);
     }
 
     #[test]
@@ -146,50 +112,33 @@ mod tests {
 
     #[test]
     fn test_validate_region_valid() {
-        // Test valid regions
-        assert!(validate_region("us-east-1").is_ok());
-        assert!(validate_region("eu-west-1").is_ok());
-        assert!(validate_region("ap-northeast-1").is_ok());
-        assert!(validate_region("ca-central-1").is_ok());
-        assert!(validate_region("sa-east-1").is_ok());
+        let regions = ["us-east-1", "eu-west-1", "ap-northeast-1"];
+        assert!(validate_region("us-east-1", regions).is_ok());
+        assert!(validate_region("eu-west-1", regions).is_ok());
+        assert!(validate_region("ap-northeast-1", regions).is_ok());
     }
 
     #[test]
-    fn test_validate_region_invalid() {
-        // Test invalid regions
-        let result = validate_region("invalid-region");
+    fn test_validate_region_new_regions() {
+        // Regions missing from the old hardcoded list but present in the real data
+        let regions = ["ap-east-2", "ap-southeast-5", "mx-central-1"];
+        assert!(validate_region("ap-east-2", regions).is_ok());
+        assert!(validate_region("ap-southeast-5", regions).is_ok());
+        assert!(validate_region("mx-central-1", regions).is_ok());
+    }
+
+    #[test]
+    fn test_validate_region_invalid_lists_available_regions_sorted() {
+        let regions = ["us-east-1", "ap-east-2", "eu-west-1"];
+        let result = validate_region("invalid-region", regions);
         assert!(result.is_err());
 
         let error_message = result.unwrap_err().to_string();
         assert!(error_message.contains("Invalid AWS region 'invalid-region'"));
+        // Available regions must be listed, sorted
+        assert!(error_message.contains("ap-east-2, eu-west-1, us-east-1"));
 
-        // Test other invalid regions
-        assert!(validate_region("us-east-3").is_err());
-        assert!(validate_region("eu-west-4").is_err());
-        assert!(validate_region("").is_err());
-        assert!(validate_region("not-a-region").is_err());
-    }
-
-    #[test]
-    fn test_cli_validate_valid_region() {
-        let cli = Cli::parse_from(["spotter", "--region", "us-west-2"]);
-        assert!(cli.validate().is_ok());
-    }
-
-    #[test]
-    fn test_cli_validate_invalid_region() {
-        let cli = Cli::parse_from(["spotter", "--region", "invalid-region"]);
-        let result = cli.validate();
-        assert!(result.is_err());
-
-        let error_message = result.unwrap_err().to_string();
-        assert!(error_message.contains("Invalid AWS region 'invalid-region'"));
-    }
-
-    #[test]
-    fn test_cli_validate_default_region() {
-        let cli = Cli::parse_from(["spotter"]);
-        assert!(cli.validate().is_ok());
-        assert_eq!(cli.region, "us-east-1");
+        assert!(validate_region("us-east-3", regions).is_err());
+        assert!(validate_region("", regions).is_err());
     }
 }

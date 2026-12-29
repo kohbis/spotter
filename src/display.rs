@@ -1,29 +1,91 @@
+use crate::aws::{AdvisorData, PriceData};
 use anyhow::Result;
 use prettytable::{Cell, Row, Table};
-use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::io::Write;
 
+/// Built-in interruption rate labels, used as a fallback when the advisor
+/// data does not include `ranges`.
+const FALLBACK_INTERRUPTION_LABELS: [&str; 5] = ["<5%", "5-10%", "10-15%", "15-20%", ">20%"];
+
+/// One row of spot instance data, built from the advisor data (and optionally
+/// joined with price data) before rendering.
 #[derive(Clone, Debug)]
-pub struct InstanceInfo {
-    pub interruption_rate: String,
-    pub savings: String,
-    pub linux_spot_price: String,
-    pub windows_spot_price: String,
-    pub memory_gb: String,
-    pub cores: String,
+pub struct SpotRow {
+    pub instance_type: String,
+    pub interruption: String,
+    pub savings: Option<u8>,
+    pub memory_gb: Option<f64>,
+    pub cores: Option<u32>,
+    pub linux_price: Option<String>,
+    pub windows_price: Option<String>,
 }
 
-pub fn display_spot_data(
+/// Builds the rows to display for a region, sorted by family, then cores,
+/// then memory, then name.
+///
+/// Rows come only from the advisor Linux data for the given region; instances
+/// that appear only in the price data are dropped (they have no advisor info).
+/// Prices are joined by the instance type name (`size`) for that region.
+/// A blank filter is treated as no filter.
+pub fn build_rows(
     region: &str,
-    instance_type: Option<&str>,
-    advisor_data: &Value,
-    price_data: &Value,
-    show_spot_price: bool,
-) -> Result<()> {
-    // Create a table to display the data
+    filter: Option<&str>,
+    advisor: &AdvisorData,
+    price: Option<&PriceData>,
+) -> Vec<SpotRow> {
+    let price_map = price.map(|p| build_price_map(p, region));
+
+    let mut rows = Vec::new();
+    if let Some(os_instances) = advisor
+        .spot_advisor
+        .get(region)
+        .and_then(|os_map| os_map.get("Linux"))
+    {
+        for (instance_name, entry) in os_instances {
+            if let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty())
+                && !matches_filter(instance_name, filter)
+            {
+                continue;
+            }
+
+            let specs = advisor.instance_types.get(instance_name);
+            let (linux_price, windows_price) = price_map
+                .as_ref()
+                .and_then(|m| m.get(instance_name.as_str()))
+                .cloned()
+                .unwrap_or((None, None));
+
+            rows.push(SpotRow {
+                instance_type: instance_name.clone(),
+                interruption: interruption_label(advisor, entry.rate_index),
+                savings: Some(entry.savings),
+                memory_gb: specs.and_then(|s| s.ram_gb),
+                cores: specs.and_then(|s| s.cores),
+                linux_price,
+                windows_price,
+            });
+        }
+    }
+
+    rows.sort_by(name_order);
+    rows
+}
+
+/// Default order: family (string), then cores, then memory, then full name.
+fn name_order(a: &SpotRow, b: &SpotRow) -> Ordering {
+    family(&a.instance_type)
+        .cmp(family(&b.instance_type))
+        .then_with(|| a.cores.cmp(&b.cores))
+        .then_with(|| cmp_option_f64(a.memory_gb, b.memory_gb))
+        .then_with(|| a.instance_type.cmp(&b.instance_type))
+}
+
+/// Renders the rows into a table.
+pub fn render_table(rows: &[SpotRow], region: &str, show_price: bool) -> Table {
     let mut table = Table::new();
 
-    // Add table headers
     let mut headers = vec![
         Cell::new("Instance Type"),
         Cell::new("Region"),
@@ -31,482 +93,196 @@ pub fn display_spot_data(
         Cell::new("Memory (GB)"),
         Cell::new("Cores"),
     ];
-
-    if show_spot_price {
+    if show_price {
         headers.push(Cell::new("Linux Spot Price"));
         headers.push(Cell::new("Windows Spot Price"));
     }
-
     headers.push(Cell::new("Savings"));
     table.add_row(Row::new(headers));
 
-    log::info!("Processing spot instance data...");
-
-    // Extract instance specifications from the instance_types data
-    let mut instance_specs: HashMap<String, (String, String)> = HashMap::new();
-    if let Some(instance_types) = advisor_data.get("instance_types") {
-        if let Some(instance_types_obj) = instance_types.as_object() {
-            log::debug!(
-                "Processing {} instance type specifications",
-                instance_types_obj.len()
-            );
-            for (instance_name, instance_info) in instance_types_obj {
-                if let Some(info) = instance_info.as_object() {
-                    let ram_gb = info
-                        .get("ram_gb")
-                        .and_then(Value::as_f64)
-                        .map(|r| r.to_string())
-                        .unwrap_or_else(|| "N/A".to_string());
-                    let cores = info
-                        .get("cores")
-                        .and_then(Value::as_u64)
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "N/A".to_string());
-
-                    instance_specs.insert(instance_name.clone(), (ram_gb, cores));
-                }
-            }
-        }
-    }
-
-    // Process advisor data
-    let advisor_regions = advisor_data["spot_advisor"].as_object().unwrap();
-    log::debug!(
-        "Number of regions in advisor data: {}",
-        advisor_regions.len()
-    );
-
-    // Check if the specified region exists in advisor data
-    if !advisor_regions.contains_key(region) {
-        log::debug!("Warning: Region '{}' not found in advisor data", region);
-        log::debug!(
-            "Available regions in advisor data: {:?}",
-            advisor_regions.keys().collect::<Vec<_>>()
-        );
-    }
-
-    // Process price data
-    let price_regions = price_data["config"]["regions"].as_array().unwrap();
-    log::debug!("Number of regions in price data: {}", price_regions.len());
-
-    // Check if the specified region exists in price data
-    let region_exists_in_price_data = price_regions
-        .iter()
-        .any(|r| r.get("region").and_then(Value::as_str) == Some(region));
-
-    if !region_exists_in_price_data {
-        log::debug!("Warning: Region '{}' not found in price data", region);
-        log::debug!(
-            "Available regions in price data: {:?}",
-            price_regions
-                .iter()
-                .filter_map(|r| r.get("region").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-        );
-    }
-
-    // Create a mapping of instance types to their data
-    let mut instance_data: HashMap<String, HashMap<String, InstanceInfo>> = HashMap::new();
-
-    // Debug counter for instance types
-    let mut instance_count = 0;
-
-    // Process advisor data - we need to handle the structure differently
-    // The advisor data has Linux/Windows at the top level, and then instance types under them
-    for (region_name, region_data) in advisor_regions {
-        let region_map = region_data.as_object().unwrap();
-
-        if region_name == region {
-            log::debug!(
-                "Found region '{}' in advisor data with {} entries",
-                region_name,
-                region_map.len()
-            );
-        }
-
-        // Check if Linux exists in the region data
-        if let Some(linux_data) = region_map.get("Linux") {
-            if let Some(linux_instances) = linux_data.as_object() {
-                log::debug!(
-                    "Found Linux instances for region {}: {}",
-                    region_name,
-                    linux_instances.len()
-                );
-
-                // Process Linux instances
-                for (instance_name, instance_info) in linux_instances {
-                    instance_count += 1;
-
-                    if let Some(info) = instance_info.as_object() {
-                        let rate_info = info.get("r").and_then(Value::as_u64).unwrap_or(0);
-                        let savings = info.get("s").and_then(Value::as_u64).unwrap_or(0);
-
-                        // Map rate_info to a descriptive string
-                        let interruption_rate = match rate_info {
-                            0 => "< 5%",
-                            1 => "5-10%",
-                            2 => "10-15%",
-                            3 => "15-20%",
-                            _ => "> 20%",
-                        };
-
-                        // Create or get the region map for this instance type
-                        let region_map = instance_data
-                            .entry(instance_name.clone())
-                            .or_insert_with(HashMap::new);
-
-                        // Get memory and cores information from instance_specs
-                        let (memory_gb, cores) = instance_specs
-                            .get(instance_name)
-                            .map(|(ram, cores)| (ram.clone(), cores.clone()))
-                            .unwrap_or_else(|| ("N/A".to_string(), "N/A".to_string()));
-
-                        // Insert or update the instance info for this region
-                        region_map.insert(
-                            region_name.clone(),
-                            InstanceInfo {
-                                interruption_rate: interruption_rate.to_string(),
-                                savings: format!("{}%", savings),
-                                linux_spot_price: "N/A".to_string(),
-                                windows_spot_price: "N/A".to_string(),
-                                memory_gb: memory_gb.clone(),
-                                cores: cores.clone(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    log::info!(
-        "Total instance types found in advisor data: {}",
-        instance_count
-    );
-
-    // Debug counter for price data
-    let mut price_instance_count = 0;
-
-    // Process price data
-    for region_data in price_regions {
-        let region_name = region_data["region"].as_str().unwrap();
-        let instance_types = region_data["instanceTypes"].as_array().unwrap();
-
-        if region_name == region {
-            log::debug!(
-                "Found region '{}' in price data with {} instance type categories",
-                region_name,
-                instance_types.len()
-            );
-        }
-
-        for instance_type_data in instance_types {
-            let instance_type_name = instance_type_data["type"].as_str().unwrap();
-            let sizes = instance_type_data["sizes"].as_array().unwrap();
-
-            if region_name == region {
-                log::debug!(
-                    "  Instance type category '{}' has {} sizes",
-                    instance_type_name,
-                    sizes.len()
-                );
-            }
-
-            for size in sizes {
-                let size_name = size["size"].as_str().unwrap();
-                let full_name = format!("{}.{}", instance_type_name, size_name);
-
-                // Extract simple instance name (e.g., "m5.large" from "generalCurrentGen.m5.large")
-                let simple_name = if let Some(last_dot_index) = full_name.rfind('.') {
-                    if let Some(second_last_dot_index) = full_name[..last_dot_index].rfind('.') {
-                        full_name[second_last_dot_index + 1..].to_string()
-                    } else {
-                        full_name.clone()
-                    }
-                } else {
-                    full_name.clone()
-                };
-
-                price_instance_count += 1;
-
-                if region_name == region && price_instance_count <= 5 {
-                    log::debug!(
-                        "    Instance type: {} -> simple: {}",
-                        full_name,
-                        simple_name
-                    );
-                }
-
-                let values = size["valueColumns"].as_array().unwrap();
-                let mut linux_spot_price = "N/A".to_string();
-                let mut windows_spot_price = "N/A".to_string();
-
-                for value in values {
-                    let name = value["name"].as_str().unwrap();
-
-                    // Get Linux spot price
-                    if name == "linux" {
-                        // Try to get spot price if available
-                        if let Some(spot_values) = value.get("prices") {
-                            if let Some(spot_prices) = spot_values.get("USD") {
-                                linux_spot_price =
-                                    spot_prices.as_str().unwrap_or("N/A").to_string();
-                            }
-                        }
-                    }
-
-                    // Get Windows spot price
-                    if name == "mswin" {
-                        // Try to get spot price if available
-                        if let Some(spot_values) = value.get("prices") {
-                            if let Some(spot_prices) = spot_values.get("USD") {
-                                windows_spot_price =
-                                    spot_prices.as_str().unwrap_or("N/A").to_string();
-                            }
-                        }
-                    }
-                }
-
-                // Update the instance info with price data using simple name
-                if let Some(region_map) = instance_data.get_mut(&simple_name) {
-                    if let Some(info) = region_map.get_mut(region_name) {
-                        info.linux_spot_price = linux_spot_price.clone();
-                        info.windows_spot_price = windows_spot_price.clone();
-
-                        if region_name == region && price_instance_count <= 5 {
-                            log::debug!(
-                                "      Updated existing entry: {} with Linux price: {}",
-                                simple_name,
-                                linux_spot_price
-                            );
-                        }
-                    }
-                } else {
-                    // Instance not found in advisor data, create a new entry
-                    let mut region_map = HashMap::new();
-                    region_map.insert(
-                        region_name.to_string(),
-                        InstanceInfo {
-                            interruption_rate: "N/A".to_string(),
-                            savings: "N/A".to_string(),
-                            linux_spot_price,
-                            windows_spot_price,
-                            memory_gb: "N/A".to_string(),
-                            cores: "N/A".to_string(),
-                        },
-                    );
-                    instance_data.insert(simple_name, region_map);
-                }
-            }
-        }
-    }
-
-    log::info!(
-        "Total instance types found in price data: {}",
-        price_instance_count
-    );
-
-    // Filter data based on region and instance type
-    let mut filtered_data: Vec<(String, InstanceInfo)> = Vec::new();
-
-    for (instance_name, region_map) in &instance_data {
-        if let Some(filter_instance) = instance_type {
-            // Check if the filter matches family or size
-            // Instance name format: "family.size" (e.g., "m5.large")
-            let parts: Vec<&str> = instance_name.split('.').collect();
-            let family = parts.get(0).unwrap_or(&"");
-            let size = parts.get(1).unwrap_or(&"");
-
-            // Check if filter matches the family, size, or the whole instance name
-            let matches = family == &filter_instance
-                || size == &filter_instance
-                || instance_name.contains(filter_instance);
-
-            if !matches {
-                continue;
-            }
-        }
-
-        if let Some(info) = region_map.get(region) {
-            filtered_data.push((instance_name.clone(), info.clone()));
-        }
-    }
-
-    // Sort by instance name
-    filtered_data.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // Add rows to the table
-    for (instance_name, info) in filtered_data {
-        let mut row_cells = vec![
-            Cell::new(&instance_name),
+    for row in rows {
+        let mut cells = vec![
+            Cell::new(&row.instance_type),
             Cell::new(region),
-            Cell::new(&info.interruption_rate),
-            Cell::new(&info.memory_gb),
-            Cell::new(&info.cores),
+            Cell::new(&row.interruption),
+            Cell::new(&format_memory(row.memory_gb)),
+            Cell::new(&format_cores(row.cores)),
         ];
-
-        if show_spot_price {
-            row_cells.push(Cell::new(&info.linux_spot_price));
-            row_cells.push(Cell::new(&info.windows_spot_price));
+        if show_price {
+            cells.push(Cell::new(row.linux_price.as_deref().unwrap_or("N/A")));
+            cells.push(Cell::new(row.windows_price.as_deref().unwrap_or("N/A")));
         }
-
-        row_cells.push(Cell::new(&info.savings));
-
-        table.add_row(Row::new(row_cells));
+        cells.push(Cell::new(&format_savings(row.savings)));
+        table.add_row(Row::new(cells));
     }
 
-    // Print the number of instances found
-    log::info!(
-        "Found {} spot instances for region: {}, filtering by instance type: {}",
-        table.len() - 1,
-        region,
-        instance_type.unwrap_or("all")
-    );
+    table
+}
 
-    // Print the table
-    table.printstd();
-
+/// Writes the rows as a table.
+pub fn write_table(
+    rows: &[SpotRow],
+    region: &str,
+    show_price: bool,
+    mut w: impl Write,
+) -> Result<()> {
+    render_table(rows, region, show_price).print(&mut w)?;
     Ok(())
+}
+
+/// Whether the price data has an entry for the region.
+pub fn price_has_region(price: &PriceData, region: &str) -> bool {
+    price.config.regions.iter().any(|r| r.region == region)
+}
+
+/// Builds a map of instance type name -> (linux price, windows price) for a region.
+fn build_price_map<'a>(
+    price: &'a PriceData,
+    region: &str,
+) -> HashMap<&'a str, (Option<String>, Option<String>)> {
+    let mut map = HashMap::new();
+    for region_data in &price.config.regions {
+        if region_data.region != region {
+            continue;
+        }
+        for instance_type in &region_data.instance_types {
+            for size in &instance_type.sizes {
+                let mut linux_price = None;
+                let mut windows_price = None;
+                for column in &size.value_columns {
+                    let usd = column.prices.as_ref().and_then(|p| p.usd.clone());
+                    match column.name.as_str() {
+                        "linux" => linux_price = usd,
+                        "mswin" => windows_price = usd,
+                        _ => {}
+                    }
+                }
+                map.insert(size.size.as_str(), (linux_price, windows_price));
+            }
+        }
+    }
+    map
+}
+
+/// Returns the interruption rate label for the given index, using the advisor
+/// `ranges` when available and falling back to built-in labels otherwise.
+fn interruption_label(advisor: &AdvisorData, rate_index: u8) -> String {
+    if let Some(ranges) = &advisor.ranges
+        && let Some(range) = ranges.iter().find(|r| r.index == rate_index)
+    {
+        return range.label.clone();
+    }
+    FALLBACK_INTERRUPTION_LABELS
+        .get(rate_index as usize)
+        .copied()
+        .unwrap_or(">20%")
+        .to_string()
+}
+
+/// Case-insensitive filter: matches if the filter equals the family (part
+/// before the first '.'), the size (part after the first '.'), or the full
+/// instance type name.
+fn matches_filter(instance_type: &str, filter: &str) -> bool {
+    if instance_type.eq_ignore_ascii_case(filter) {
+        return true;
+    }
+    let (family, size) = instance_type
+        .split_once('.')
+        .map_or((instance_type, ""), |(family, size)| (family, size));
+    family.eq_ignore_ascii_case(filter) || size.eq_ignore_ascii_case(filter)
+}
+
+/// Returns the family part (before the first '.') of an instance type name.
+fn family(instance_type: &str) -> &str {
+    instance_type
+        .split_once('.')
+        .map_or(instance_type, |(family, _)| family)
+}
+
+fn cmp_option_f64(a: Option<f64>, b: Option<f64>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+    }
+}
+
+/// Formats memory in GB: whole numbers as "8.0", otherwise full precision
+/// ("3.75", "0.5"). Missing values render as "N/A".
+fn format_memory(memory_gb: Option<f64>) -> String {
+    match memory_gb {
+        Some(gb) if gb.fract() == 0.0 => format!("{gb:.1}"),
+        Some(gb) => gb.to_string(),
+        None => "N/A".to_string(),
+    }
+}
+
+fn format_cores(cores: Option<u32>) -> String {
+    cores.map_or_else(|| "N/A".to_string(), |c| c.to_string())
+}
+
+fn format_savings(savings: Option<u8>) -> String {
+    savings.map_or_else(|| "N/A".to_string(), |s| format!("{s}%"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io;
 
-    #[test]
-    fn test_instance_info_creation() {
-        let info = InstanceInfo {
-            interruption_rate: "< 5%".to_string(),
-            savings: "80%".to_string(),
-            linux_spot_price: "0.123".to_string(),
-            windows_spot_price: "0.456".to_string(),
-            memory_gb: "16".to_string(),
-            cores: "4".to_string(),
-        };
-
-        assert_eq!(info.interruption_rate, "< 5%");
-        assert_eq!(info.savings, "80%");
-        assert_eq!(info.linux_spot_price, "0.123");
-        assert_eq!(info.windows_spot_price, "0.456");
-        assert_eq!(info.memory_gb, "16");
-        assert_eq!(info.cores, "4");
-    }
-
-    // Helper function to create mock advisor data
-    fn create_mock_advisor_data() -> Value {
-        json!({
+    fn advisor_fixture() -> AdvisorData {
+        serde_json::from_value(json!({
+            "instance_types": {
+                "m5.large": {"emr": false, "cores": 2, "ram_gb": 8.0},
+                "m5.xlarge": {"emr": false, "cores": 4, "ram_gb": 16.0},
+                "m5.2xlarge": {"emr": false, "cores": 8, "ram_gb": 32.0},
+                "m5.12xlarge": {"emr": true, "cores": 48, "ram_gb": 192.0},
+                "m5a.large": {"emr": false, "cores": 2, "ram_gb": 8.0},
+                "t3.medium": {"emr": false, "cores": 2, "ram_gb": 4.0}
+            },
+            "ranges": [
+                {"index": 0, "label": "<5%", "dots": 0, "max": 5},
+                {"index": 1, "label": "5-10%", "dots": 1, "max": 11}
+            ],
             "spot_advisor": {
                 "us-east-1": {
                     "Linux": {
-                        "m5.large": {
-                            "r": 0,
-                            "s": 80
-                        },
-                        "t3.medium": {
-                            "r": 1,
-                            "s": 70
-                        }
-                    }
-                },
-                "us-west-2": {
-                    "Linux": {
-                        "m5.large": {
-                            "r": 2,
-                            "s": 75
-                        }
+                        "m5.large": {"r": 0, "s": 80},
+                        "m5.xlarge": {"r": 1, "s": 78},
+                        "m5.2xlarge": {"r": 0, "s": 75},
+                        "m5.12xlarge": {"r": 1, "s": 70},
+                        "m5a.large": {"r": 0, "s": 81},
+                        "t3.medium": {"r": 3, "s": 65}
                     }
                 }
             },
-            "instance_types": {
-                "m5.large": {
-                    "cores": 2,
-                    "ram_gb": 8.0
-                },
-                "t3.medium": {
-                    "cores": 2,
-                    "ram_gb": 4.0
-                }
-            }
-        })
+            "global_rate": "<10%"
+        }))
+        .unwrap()
     }
 
-    // Helper function to create mock price data
-    fn create_mock_price_data() -> Value {
-        json!({
+    fn price_fixture() -> PriceData {
+        serde_json::from_value(json!({
             "config": {
                 "regions": [
                     {
                         "region": "us-east-1",
                         "instanceTypes": [
                             {
-                                "type": "m5",
+                                "type": "generalCurrentGen",
                                 "sizes": [
                                     {
-                                        "size": "large",
+                                        "size": "m5.large",
                                         "valueColumns": [
-                                            {
-                                                "name": "linux",
-                                                "prices": {
-                                                    "USD": "0.123"
-                                                }
-                                            },
-                                            {
-                                                "name": "mswin",
-                                                "prices": {
-                                                    "USD": "0.456"
-                                                }
-                                            }
+                                            {"name": "linux", "prices": {"USD": "0.045"}},
+                                            {"name": "mswin", "prices": {"USD": "0.145"}}
                                         ]
-                                    }
-                                ]
-                            },
-                            {
-                                "type": "t3",
-                                "sizes": [
+                                    },
                                     {
-                                        "size": "medium",
+                                        "size": "priceonly.nano",
                                         "valueColumns": [
-                                            {
-                                                "name": "linux",
-                                                "prices": {
-                                                    "USD": "0.042"
-                                                }
-                                            },
-                                            {
-                                                "name": "mswin",
-                                                "prices": {
-                                                    "USD": "0.073"
-                                                }
-                                            }
-                                        ]
-                                    }
-                                ]
-                            }
-                        ]
-                    },
-                    {
-                        "region": "us-west-2",
-                        "instanceTypes": [
-                            {
-                                "type": "m5",
-                                "sizes": [
-                                    {
-                                        "size": "large",
-                                        "valueColumns": [
-                                            {
-                                                "name": "linux",
-                                                "prices": {
-                                                    "USD": "0.119"
-                                                }
-                                            },
-                                            {
-                                                "name": "mswin",
-                                                "prices": {
-                                                    "USD": "0.442"
-                                                }
-                                            }
+                                            {"name": "linux", "prices": {"USD": "0.001"}}
                                         ]
                                     }
                                 ]
@@ -515,60 +291,206 @@ mod tests {
                     }
                 ]
             }
-        })
+        }))
+        .unwrap()
     }
 
-    // Test display_spot_data with no instance type filter
-    #[test]
-    fn test_display_spot_data_no_filter() -> Result<()> {
-        // Redirect stdout to capture the table output
-        let stdout = io::stdout();
-        let mut _handle = stdout.lock();
-
-        // Create mock data
-        let advisor_data = create_mock_advisor_data();
-        let price_data = create_mock_price_data();
-
-        // Call the function with no instance type filter
-        let result = display_spot_data("us-east-1", None, &advisor_data, &price_data, false);
-
-        // Check that the function executed without errors
-        assert!(result.is_ok());
-
-        // We can't easily test the actual table output in a unit test,
-        // but we can verify the function completed successfully
-        Ok(())
+    fn names(rows: &[SpotRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.instance_type.as_str()).collect()
     }
 
-    // Test display_spot_data with instance type filter
     #[test]
-    fn test_display_spot_data_with_filter() -> Result<()> {
-        // Create mock data
-        let advisor_data = create_mock_advisor_data();
-        let price_data = create_mock_price_data();
-
-        // Call the function with an instance type filter
-        let result = display_spot_data("us-east-1", Some("m5"), &advisor_data, &price_data, false);
-
-        // Check that the function executed without errors
-        assert!(result.is_ok());
-
-        Ok(())
+    fn test_build_rows_all_sorted() {
+        let advisor = advisor_fixture();
+        let rows = build_rows("us-east-1", None, &advisor, None);
+        // Family (string), then cores, then memory, then name
+        assert_eq!(
+            names(&rows),
+            vec![
+                "m5.large",
+                "m5.xlarge",
+                "m5.2xlarge",
+                "m5.12xlarge",
+                "m5a.large",
+                "t3.medium"
+            ]
+        );
     }
 
-    // Test display_spot_data with spot price display
     #[test]
-    fn test_display_spot_data_with_spot_price() -> Result<()> {
-        // Create mock data
-        let advisor_data = create_mock_advisor_data();
-        let price_data = create_mock_price_data();
+    fn test_build_rows_filter_family() {
+        let advisor = advisor_fixture();
+        let rows = build_rows("us-east-1", Some("m5"), &advisor, None);
+        assert_eq!(
+            names(&rows),
+            vec!["m5.large", "m5.xlarge", "m5.2xlarge", "m5.12xlarge"]
+        );
+    }
 
-        // Call the function with spot price display enabled
-        let result = display_spot_data("us-east-1", None, &advisor_data, &price_data, true);
+    #[test]
+    fn test_build_rows_filter_family_case_insensitive() {
+        let advisor = advisor_fixture();
+        let rows = build_rows("us-east-1", Some("M5"), &advisor, None);
+        assert_eq!(
+            names(&rows),
+            vec!["m5.large", "m5.xlarge", "m5.2xlarge", "m5.12xlarge"]
+        );
+    }
 
-        // Check that the function executed without errors
-        assert!(result.is_ok());
+    #[test]
+    fn test_build_rows_filter_family_does_not_match_other_family() {
+        // "m5" must NOT match "m5a.large"
+        let advisor = advisor_fixture();
+        let rows = build_rows("us-east-1", Some("m5"), &advisor, None);
+        assert!(!names(&rows).contains(&"m5a.large"));
 
-        Ok(())
+        let rows = build_rows("us-east-1", Some("m5a"), &advisor, None);
+        assert_eq!(names(&rows), vec!["m5a.large"]);
+    }
+
+    #[test]
+    fn test_build_rows_filter_size_does_not_match_partial_size() {
+        // "large" must NOT match "xlarge"
+        let advisor = advisor_fixture();
+        let rows = build_rows("us-east-1", Some("large"), &advisor, None);
+        assert_eq!(names(&rows), vec!["m5.large", "m5a.large"]);
+
+        let rows = build_rows("us-east-1", Some("xlarge"), &advisor, None);
+        assert_eq!(names(&rows), vec!["m5.xlarge"]);
+
+        let rows = build_rows("us-east-1", Some("LARGE"), &advisor, None);
+        assert_eq!(names(&rows), vec!["m5.large", "m5a.large"]);
+    }
+
+    #[test]
+    fn test_build_rows_filter_full_name() {
+        let advisor = advisor_fixture();
+        let rows = build_rows("us-east-1", Some("m5.large"), &advisor, None);
+        assert_eq!(names(&rows), vec!["m5.large"]);
+
+        let rows = build_rows("us-east-1", Some("M5.Large"), &advisor, None);
+        assert_eq!(names(&rows), vec!["m5.large"]);
+
+        let rows = build_rows("us-east-1", Some("nonexistent"), &advisor, None);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn test_build_rows_unknown_region_is_empty() {
+        let advisor = advisor_fixture();
+        let rows = build_rows("eu-west-1", None, &advisor, None);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn test_build_rows_price_join() {
+        let advisor = advisor_fixture();
+        let price = price_fixture();
+        let rows = build_rows("us-east-1", Some("m5.large"), &advisor, Some(&price));
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.linux_price.as_deref(), Some("0.045"));
+        assert_eq!(row.windows_price.as_deref(), Some("0.145"));
+
+        // Instances without price data get None
+        let rows = build_rows("us-east-1", Some("m5.xlarge"), &advisor, Some(&price));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].linux_price, None);
+        assert_eq!(rows[0].windows_price, None);
+    }
+
+    #[test]
+    fn test_build_rows_excludes_price_only_instances() {
+        // "priceonly.nano" exists only in the price data and must be dropped
+        let advisor = advisor_fixture();
+        let price = price_fixture();
+        let rows = build_rows("us-east-1", None, &advisor, Some(&price));
+        assert!(!names(&rows).contains(&"priceonly.nano"));
+        assert_eq!(rows.len(), 6);
+    }
+
+    #[test]
+    fn test_build_rows_uses_ranges_label() {
+        let advisor = advisor_fixture();
+        let rows = build_rows("us-east-1", Some("m5.large"), &advisor, None);
+        // Label comes from `ranges`
+        assert_eq!(rows[0].interruption, "<5%");
+        assert_eq!(rows[0].savings, Some(80));
+        assert_eq!(rows[0].memory_gb, Some(8.0));
+        assert_eq!(rows[0].cores, Some(2));
+    }
+
+    #[test]
+    fn test_build_rows_fallback_label_when_index_not_in_ranges() {
+        let advisor = advisor_fixture();
+        // t3.medium has r=3 which is not covered by the fixture ranges -> built-in label
+        let rows = build_rows("us-east-1", Some("t3.medium"), &advisor, None);
+        assert_eq!(rows[0].interruption, "15-20%");
+    }
+
+    #[test]
+    fn test_build_rows_fallback_labels_when_ranges_missing() {
+        let advisor: AdvisorData = serde_json::from_value(json!({
+            "spot_advisor": {
+                "us-east-1": {
+                    "Linux": {
+                        "m5.large": {"r": 0, "s": 80},
+                        "m5.xlarge": {"r": 4, "s": 50}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(advisor.ranges.is_none());
+
+        let rows = build_rows("us-east-1", Some("m5.large"), &advisor, None);
+        assert_eq!(rows[0].interruption, "<5%");
+        // Missing instance_types -> specs are None
+        assert_eq!(rows[0].memory_gb, None);
+        assert_eq!(rows[0].cores, None);
+
+        let rows = build_rows("us-east-1", Some("m5.xlarge"), &advisor, None);
+        assert_eq!(rows[0].interruption, ">20%");
+    }
+
+    #[test]
+    fn test_format_memory() {
+        assert_eq!(format_memory(Some(8.0)), "8.0");
+        assert_eq!(format_memory(Some(16.0)), "16.0");
+        assert_eq!(format_memory(Some(3.75)), "3.75");
+        assert_eq!(format_memory(Some(0.5)), "0.5");
+        assert_eq!(format_memory(None), "N/A");
+    }
+
+    #[test]
+    fn test_render_table() {
+        let advisor = advisor_fixture();
+        let price = price_fixture();
+        let rows = build_rows("us-east-1", None, &advisor, Some(&price));
+
+        let table = render_table(&rows, "us-east-1", true);
+        // header row + one row per instance
+        assert_eq!(table.len(), rows.len() + 1);
+
+        let table = render_table(&rows, "us-east-1", false);
+        assert_eq!(table.len(), rows.len() + 1);
+    }
+
+    #[test]
+    fn test_price_has_region() {
+        let price = price_fixture();
+        assert!(price_has_region(&price, "us-east-1"));
+        assert!(!price_has_region(&price, "mx-central-1"));
+    }
+
+    #[test]
+    fn test_build_rows_blank_filter_is_no_filter() {
+        let advisor = advisor_fixture();
+        assert_eq!(build_rows("us-east-1", Some(""), &advisor, None).len(), 6);
+        assert_eq!(build_rows("us-east-1", Some("  "), &advisor, None).len(), 6);
+        assert_eq!(
+            names(&build_rows("us-east-1", Some(" m5a "), &advisor, None)),
+            vec!["m5a.large"]
+        );
     }
 }

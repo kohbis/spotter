@@ -8,7 +8,7 @@ A command-line tool for AWS EC2 Spot Instance Advisor. Spotter helps you find th
 ## Features
 
 - 🔍 View spot instance interruption rates and savings percentages
-- 🌐 Support for all AWS regions
+- 🌐 Support for all AWS regions (validated against the latest Spot Advisor data)
 - 🔎 Filter by instance type, family, or size
 - 📊 Tabular output for easy comparison
 
@@ -46,7 +46,15 @@ spotter
 spotter --region ap-northeast-1
 ```
 
+The region is validated against the regions available in the latest Spot
+Advisor data; an invalid region prints the list of available regions.
+
 ### Filtering by Instance Type
+
+The filter is case-insensitive and matches the exact instance family (the part
+before the first `.`), the exact size (the part after the first `.`), or the
+exact full instance type name. Partial matches do not apply: `m5` does not
+match `m5a.large`, and `large` does not match `xlarge`.
 
 ```bash
 # Filter by instance family
@@ -77,21 +85,25 @@ spotter --help
 
 ## Example Output
 
+`spotter --spot-price`, showing a few instance types (values change over time):
+
 ```
-+---------------+--------------+-------------------+-----------+-------+------------------+--------------------+---------+
-| Instance Type | Region       | Interruption Rate | Memory GB | Cores | Linux Spot Price | Windows Spot Price | Savings |
-+---------------+--------------+-------------------+-----------+-------+------------------+--------------------+---------+
-| c5.large      | us-east-1    | < 5%              | 4.0       | 2     | 0.0431           | 0.1431             | 72%     |
-| m5.large      | us-east-1    | 5-10%             | 8.0       | 2     | 0.0452           | 0.1452             | 68%     |
-| r5.large      | us-east-1    | < 5%              | 16.0      | 2     | 0.0595           | 0.1595             | 70%     |
-+---------------+--------------+-------------------+-----------+-------+------------------+--------------------+---------+
++---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
+| Instance Type | Region    | Interruption Rate | Memory (GB) | Cores | Linux Spot Price | Windows Spot Price | Savings |
++---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
+| c5.large      | us-east-1 | 10-15%            | 4.0         | 2     | 0.0385           | 0.1235             | 61%     |
++---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
+| m5.large      | us-east-1 | >20%              | 8.0         | 2     | 0.0434           | 0.1311             | 59%     |
++---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
+| r5.large      | us-east-1 | >20%              | 16.0        | 2     | 0.061            | 0.1391             | 62%     |
++---------------+-----------+-------------------+-------------+-------+------------------+--------------------+---------+
 ```
 
 ## How It Works
 
 Spotter fetches data from two AWS sources:
 1. [**Spot Advisor Data**](https://spot-bid-advisor.s3.amazonaws.com/spot-advisor-data.json): Provides information about interruption rates and savings percentages
-2. [**Spot Price Data**](https://spot-price.s3.amazonaws.com/spot.js): Provides current spot prices for different instance types
+2. [**Spot Price Data**](https://spot-price.s3.amazonaws.com/spot.js): Provides current spot prices for different instance types (fetched only when `--spot-price` is set)
 
 The tool combines this information to give you a comprehensive view of spot instances, helping you make informed decisions about which instances to use for your workloads.
 

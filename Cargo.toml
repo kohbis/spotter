@@ -2,6 +2,7 @@
 name = "spotter"
 version = "0.1.7"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "AWS EC2 Spot Instance Advisor CLI Tool"
 repository = "https://github.com/kohbis/spotter"

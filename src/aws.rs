@@ -1,222 +1,221 @@
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
-use serde_json::Value;
+use serde::Deserialize;
+use std::collections::HashMap;
 
 pub const SPOT_ADVISOR_DATA_URL: &str =
     "https://spot-bid-advisor.s3.amazonaws.com/spot-advisor-data.json";
-pub const SPOT_PRICE_DATA_URL: &str = "http://spot-price.s3.amazonaws.com/spot.js";
+pub const SPOT_PRICE_DATA_URL: &str = "https://spot-price.s3.amazonaws.com/spot.js";
 
-pub async fn fetch_spot_advisor_data(client: &Client) -> Result<Value> {
+/// Typed representation of the Spot Advisor data.
+/// Unknown fields are ignored so that minor schema changes do not break parsing.
+#[derive(Debug, Deserialize)]
+pub struct AdvisorData {
+    #[serde(default)]
+    pub instance_types: HashMap<String, InstanceType>,
+    #[serde(default)]
+    pub ranges: Option<Vec<InterruptionRange>>,
+    /// Required: a missing key means the schema changed, which must surface as a parse error.
+    pub spot_advisor: HashMap<String, HashMap<String, HashMap<String, AdvisorEntry>>>,
+}
+
+/// Per-instance-type specifications from the advisor data.
+#[derive(Debug, Deserialize)]
+pub struct InstanceType {
+    #[serde(default)]
+    pub cores: Option<u32>,
+    #[serde(default)]
+    pub ram_gb: Option<f64>,
+}
+
+/// An interruption-rate range from the advisor data (label looked up by `index`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct InterruptionRange {
+    pub index: u8,
+    pub label: String,
+}
+
+/// Advisor entry for one instance type in one region/OS: interruption rate index and savings.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct AdvisorEntry {
+    /// Interruption rate index (0..=4), looked up in `ranges`.
+    #[serde(rename = "r")]
+    pub rate_index: u8,
+    /// Savings over on-demand, in percent.
+    #[serde(rename = "s")]
+    pub savings: u8,
+}
+
+/// Typed representation of the Spot Price data (extracted from the JSONP payload).
+#[derive(Debug, Deserialize)]
+pub struct PriceData {
+    pub config: PriceConfig,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PriceConfig {
+    #[serde(default)]
+    pub regions: Vec<PriceRegion>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PriceRegion {
+    pub region: String,
+    #[serde(rename = "instanceTypes", default)]
+    pub instance_types: Vec<PriceInstanceType>,
+}
+
+/// A category of instance types; `size` on each entry already holds the full
+/// instance type name (e.g. "m5.large"), so the category name itself is unused.
+#[derive(Debug, Deserialize)]
+pub struct PriceInstanceType {
+    #[serde(default)]
+    pub sizes: Vec<PriceSize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PriceSize {
+    pub size: String,
+    #[serde(rename = "valueColumns", default)]
+    pub value_columns: Vec<ValueColumn>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ValueColumn {
+    pub name: String,
+    #[serde(default)]
+    pub prices: Option<Prices>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Prices {
+    #[serde(rename = "USD")]
+    pub usd: Option<String>,
+}
+
+/// Fetches and parses the Spot Advisor data.
+pub async fn fetch_spot_advisor_data(client: &Client) -> Result<AdvisorData> {
     log::info!("Fetching spot advisor data...");
     let url = SPOT_ADVISOR_DATA_URL;
-    let response = client.get(url).send().await?;
-    let data = response.json::<Value>().await?;
-
-    // Print a sample of the data structure
-    if let Some(spot_advisor) = data.get("spot_advisor") {
-        if let Some(regions) = spot_advisor.as_object() {
-            if let Some((region_name, region_data)) = regions.iter().next() {
-                log::debug!("Sample region from advisor data: {}", region_name);
-                if let Some(instances) = region_data.as_object() {
-                    log::debug!(
-                        "Number of instance entries in region {}: {}",
-                        region_name,
-                        instances.len()
-                    );
-
-                    // Print a few instance names to understand the structure
-                    for (i, (instance_name, instance_info)) in instances.iter().enumerate() {
-                        if i < 5 {
-                            log::debug!("  Instance {}: {}", i + 1, instance_name);
-                            if let Some(info) = instance_info.as_object() {
-                                if let Some(rate) = info.get("r") {
-                                    log::debug!("    Rate value: {}", rate);
-                                }
-                                if let Some(savings) = info.get("s") {
-                                    log::debug!("    Savings value: {}", savings);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Check for instance_types data structure
-    if let Some(instance_types) = data.get("instance_types") {
-        if let Some(instance_types_obj) = instance_types.as_object() {
-            log::debug!(
-                "Found instance_types with {} entries",
-                instance_types_obj.len()
-            );
-            // Print a few examples
-            for (i, (instance_name, instance_info)) in instance_types_obj.iter().enumerate() {
-                if i < 3 {
-                    log::debug!("  Instance type {}: {}", i + 1, instance_name);
-                    if let Some(info) = instance_info.as_object() {
-                        if let Some(cores) = info.get("cores") {
-                            log::debug!("    Cores: {}", cores);
-                        }
-                        if let Some(ram_gb) = info.get("ram_gb") {
-                            log::debug!("    RAM GB: {}", ram_gb);
-                        }
-                        if let Some(emr) = info.get("emr") {
-                            log::debug!("    EMR: {}", emr);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("Failed to fetch spot advisor data from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("Spot advisor data request returned an error for {url}"))?;
+    let data = response
+        .json::<AdvisorData>()
+        .await
+        .with_context(|| format!("Failed to parse spot advisor data from {url}"))?;
+    log::debug!(
+        "Fetched spot advisor data: {} regions",
+        data.spot_advisor.len()
+    );
     Ok(data)
 }
 
-pub async fn fetch_spot_price_data(client: &Client) -> Result<Value> {
+/// Fetches and parses the Spot Price data (JSONP payload).
+pub async fn fetch_spot_price_data(client: &Client) -> Result<PriceData> {
     log::info!("Fetching spot price data...");
     let url = SPOT_PRICE_DATA_URL;
-    let response = client.get(url).send().await?;
-    let text = response.text().await?;
-
-    // Extract JSON from callback function
-    let callback_prefix = "callback(";
-    let start_idx = text
-        .find(callback_prefix)
-        .map(|idx| idx + callback_prefix.len())
-        .unwrap_or_else(|| text.find('{').unwrap_or(0));
-
-    let end_idx = text.rfind('}').unwrap_or(text.len());
-    let json_str = &text[start_idx..=end_idx];
-
-    // Remove trailing parenthesis if present
-    let json_str = if json_str.ends_with(')') {
-        &json_str[..json_str.len() - 1]
-    } else {
-        json_str
-    };
-
-    let data = serde_json::from_str::<Value>(json_str)?;
-
-    // Print a sample of the data structure
-    if let Some(config) = data.get("config") {
-        if let Some(regions) = config.get("regions") {
-            if let Some(regions_array) = regions.as_array() {
-                if !regions_array.is_empty() {
-                    if let Some(region_name) = regions_array[0].get("region") {
-                        log::debug!("Sample region from price data: {}", region_name);
-                    }
-
-                    // Print more detailed information about the price data structure
-                    if let Some(instance_types) = regions_array[0].get("instanceTypes") {
-                        if let Some(instance_types_array) = instance_types.as_array() {
-                            if !instance_types_array.is_empty() {
-                                if let Some(instance_type) = instance_types_array[0].get("type") {
-                                    log::debug!(
-                                        "Sample instance type from price data: {}",
-                                        instance_type
-                                    );
-
-                                    // Print information about sizes
-                                    if let Some(sizes) = instance_types_array[0].get("sizes") {
-                                        if let Some(sizes_array) = sizes.as_array() {
-                                            if !sizes_array.is_empty() {
-                                                log::debug!(
-                                                    "  Number of sizes: {}",
-                                                    sizes_array.len()
-                                                );
-                                                if let Some(size_name) = sizes_array[0].get("size")
-                                                {
-                                                    log::debug!("  Sample size: {}", size_name);
-
-                                                    // Print information about value columns
-                                                    if let Some(value_columns) =
-                                                        sizes_array[0].get("valueColumns")
-                                                    {
-                                                        if let Some(value_columns_array) =
-                                                            value_columns.as_array()
-                                                        {
-                                                            log::debug!(
-                                                                "    Number of value columns: {}",
-                                                                value_columns_array.len()
-                                                            );
-                                                            for (i, value_column) in
-                                                                value_columns_array
-                                                                    .iter()
-                                                                    .enumerate()
-                                                            {
-                                                                if i < 3 {
-                                                                    if let Some(name) =
-                                                                        value_column.get("name")
-                                                                    {
-                                                                        log::debug!(
-                                                                            "    Value column {}: {}",
-                                                                            i + 1,
-                                                                            name
-                                                                        );
-
-                                                                        // Check if there's spot price information
-                                                                        if let Some(_spot) =
-                                                                            value_column.get("spot")
-                                                                        {
-                                                                            log::debug!(
-                                                                                "      Has spot price information"
-                                                                            );
-                                                                        } else {
-                                                                            log::debug!(
-                                                                                "      No spot price information"
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("Failed to fetch spot price data from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("Spot price data request returned an error for {url}"))?;
+    let text = response
+        .text()
+        .await
+        .with_context(|| format!("Failed to read spot price data from {url}"))?;
+    let json_str = strip_jsonp(&text)
+        .with_context(|| format!("Failed to extract JSON from spot price data at {url}"))?;
+    let data = serde_json::from_str::<PriceData>(json_str)
+        .with_context(|| format!("Failed to parse spot price data from {url}"))?;
+    log::debug!(
+        "Fetched spot price data: {} regions",
+        data.config.regions.len()
+    );
     Ok(data)
+}
+
+/// Extracts the JSON object from a JSONP payload such as `callback({...});`,
+/// or from plain JSON. Returns the slice between the first '{' and the last '}',
+/// or an error if either brace is missing. Never panics.
+pub fn strip_jsonp(text: &str) -> Result<&str> {
+    let start = text
+        .find('{')
+        .context("No JSON object found: missing opening '{'")?;
+    let end = text
+        .rfind('}')
+        .context("No JSON object found: missing closing '}'")?;
+    if end < start {
+        return Err(anyhow!(
+            "No JSON object found: closing '}}' appears before opening '{{'"
+        ));
+    }
+    Ok(&text[start..=end])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    // This test mocks the process of extracting JSON from the callback function
     #[test]
-    fn test_extract_json_from_callback() {
-        let callback_text = "callback({\"key\": \"value\"})";
+    fn test_advisor_data_requires_spot_advisor() {
+        assert!(serde_json::from_value::<AdvisorData>(serde_json::json!({})).is_err());
+        assert!(
+            serde_json::from_value::<AdvisorData>(serde_json::json!({"spot_advisor": {}})).is_ok()
+        );
+    }
 
-        // Extract JSON from callback function
-        let callback_prefix = "callback(";
-        let start_idx = callback_text
-            .find(callback_prefix)
-            .map(|idx| idx + callback_prefix.len())
-            .unwrap_or_else(|| callback_text.find('{').unwrap_or(0));
+    #[test]
+    fn test_strip_jsonp_callback() {
+        let text = "callback({\"key\": \"value\"})";
+        assert_eq!(strip_jsonp(text).unwrap(), "{\"key\": \"value\"}");
+    }
 
-        let end_idx = callback_text.rfind('}').unwrap_or(callback_text.len());
-        let json_str = &callback_text[start_idx..=end_idx];
+    #[test]
+    fn test_strip_jsonp_trailing_semicolon_and_newline() {
+        let text = "callback({\"key\": \"value\"});\n";
+        assert_eq!(strip_jsonp(text).unwrap(), "{\"key\": \"value\"}");
+    }
 
-        // Remove trailing parenthesis if present
-        let json_str = if json_str.ends_with(')') {
-            &json_str[..json_str.len() - 1]
-        } else {
-            json_str
-        };
+    #[test]
+    fn test_strip_jsonp_plain_json() {
+        let text = "{\"key\": \"value\"}";
+        assert_eq!(strip_jsonp(text).unwrap(), "{\"key\": \"value\"}");
+    }
 
-        let data = serde_json::from_str::<Value>(json_str).unwrap();
+    #[test]
+    fn test_strip_jsonp_nested_braces() {
+        let text = "callback({\"outer\": {\"inner\": 1}});";
+        assert_eq!(strip_jsonp(text).unwrap(), "{\"outer\": {\"inner\": 1}}");
+    }
 
-        assert_eq!(data, json!({"key": "value"}));
+    #[test]
+    fn test_strip_jsonp_missing_opening_brace() {
+        assert!(strip_jsonp("callback(\"key\": 1);").is_err());
+    }
+
+    #[test]
+    fn test_strip_jsonp_missing_closing_brace() {
+        assert!(strip_jsonp("callback({\"key\": 1;").is_err());
+    }
+
+    #[test]
+    fn test_strip_jsonp_no_braces() {
+        assert!(strip_jsonp("callback();").is_err());
+        assert!(strip_jsonp("").is_err());
+    }
+
+    #[test]
+    fn test_strip_jsonp_parses_as_valid_json() {
+        let text = "callback({\"key\": \"value\"});\n";
+        let json_str = strip_jsonp(text).unwrap();
+        let value: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(value, serde_json::json!({"key": "value"}));
     }
 }
