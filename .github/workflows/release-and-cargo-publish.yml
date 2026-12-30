@@ -123,11 +123,13 @@ jobs:
     needs: [release-please, github-release]
     if: needs.release-please.outputs.created
     steps:
+      # Token from the GitHub App used for release automation (shared with rslack).
+      # GITHUB_TOKEN cannot dispatch workflows in another repository.
       - uses: actions/create-github-app-token@v3.5.0
         id: app-token
         with:
-          client-id: ${{ vars.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: homebrew-spotter
           permission-actions: write
