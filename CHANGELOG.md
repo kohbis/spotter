@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.9](https://github.com/kohbis/spotter/compare/v0.1.8...v0.1.9) (2026-12-30)
+
+
+### Continuous Integration
+
+* name the App credentials after the homebrew-tap-releaser App ([87434a7](https://github.com/kohbis/spotter/commit/87434a7079f4fe6fee6592837c9350ffd1d08fce))
+* name the release App credentials after their purpose ([7309a9e](https://github.com/kohbis/spotter/commit/7309a9e5f51ed18d8a6261da07bead6b9e84d234))
+* pin GitHub Actions and verify them with a lockfile ([db416f4](https://github.com/kohbis/spotter/commit/db416f4406e579a6d7898bed6b92ab6b04813032))
+* pin GitHub Actions to exact versions and add actions lock file ([4aa5ae5](https://github.com/kohbis/spotter/commit/4aa5ae563a3e2bb697b2adf4e49709d99230e9ad))
+* run release-please with the release-please App token ([3e25165](https://github.com/kohbis/spotter/commit/3e25165e2307cd28b87e46611b950621e2085980))
+* run release-please with the release-please App token ([d4f9085](https://github.com/kohbis/spotter/commit/d4f908504da2955674b067ba3e4063ef680e6b3a))
+* update Homebrew formula after each release ([8cc962b](https://github.com/kohbis/spotter/commit/8cc962bbb5bd97b7534f44b6975d4545ac87b3d7))
+* update the Homebrew formula after each release ([977bfc3](https://github.com/kohbis/spotter/commit/977bfc3c3faa107eca1275a3f3cfd928b9a70cfd))
+
 ## [0.1.8](https://github.com/kohbis/spotter/compare/v0.1.7...v0.1.8) (2026-12-29)
 
 
